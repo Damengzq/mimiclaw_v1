@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <driver/gpio.h>
 #include <driver/i2s_std.h>
+#include "audio_ringbuf.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -123,6 +124,23 @@ bool audio_i2s_is_initialised(void);
  * @brief Deinitialise I2S driver and free resources.
  */
 esp_err_t audio_i2s_deinit(void);
+
+/**
+ * @brief Attach a ring buffer to receive PCM samples.
+ *
+ * The recording task will push every captured batch to this buffer.
+ * A single ring buffer can be shared with multiple consumers (Agent, VAD, etc.).
+ * Safe to call before or after audio_i2s_start_recording().
+ *
+ * @param rb  Ring buffer created with audio_ringbuf_create().
+ *            Pass NULL to detach.
+ */
+void audio_i2s_attach_ringbuf(audio_ringbuf_t *rb);
+
+/**
+ * @brief Get the currently attached ring buffer handle.
+ */
+audio_ringbuf_t *audio_i2s_get_ringbuf(void);
 
 #ifdef __cplusplus
 }

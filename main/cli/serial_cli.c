@@ -14,6 +14,7 @@
 #include "skills/skill_loader.h"
 #include "drivers/audio/es7210.h"
 #include "drivers/audio/audio_i2s.h"
+#include "drivers/audio/audio_ringbuf.h"
 #include "drivers/audio/pca9557.h"
 
 #include <string.h>
@@ -783,6 +784,89 @@ static int cmd_restart(int argc, char **argv)
 
 /* === Audio I2S commands === */
 
+/* === Ring buffer consumer test (A2) === */
+
+static audio_ringbuf_t *s_rbtest_buf  = NULL;
+static TaskHandle_t     s_rbtest_task = NULL;
+
+/* Consumer task: runs on Core 1 (or any), reads from ring buffer.
+ * Prints a summary every second showing consumer-side stats. */
+static void rbtest_consumer_task(void *arg)
+{
+    (void)arg;
+
+    /* Read in 10 ms batches (240 samples) to match I2S producer rate */
+    const size_t batch_words = 240;
+    int16_t *buf = (int16_t *)heap_caps_calloc(batch_words, sizeof(int16_t),
+                                                MALLOC_CAP_INTERNAL);
+    if (buf == NULL) {
+        ESP_LOGE(TAG, "rbtest: failed to allocate consumer buffer");
+        s_rbtest_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    uint32_t total_consumed = 0;
+    uint32_t batch_count    = 0;
+    uint32_t summary_count  = 0;
+    int16_t  peak_amp      = 0;
+
+    ESP_LOGI(TAG, "rbtest consumer started on core %d", xPortGetCoreID());
+
+    while (s_rbtest_buf != NULL) {
+        size_t n = audio_ringbuf_pop(s_rbtest_buf, buf, batch_words);
+
+        if (n > 0) {
+            total_consumed += n;
+
+            int16_t batch_peak = 0;
+            for (size_t i = 0; i < n; i++) {
+                int16_t abs_val = (buf[i] < 0) ? -buf[i] : buf[i];
+                if (abs_val > batch_peak) batch_peak = abs_val;
+            }
+            if (batch_peak > peak_amp) peak_amp = batch_peak;
+
+            /* Print first 4 consumer samples every 100 batches with real data */
+            if (n > 0 && batch_count % 100 == 0) {
+                printf("[rbtest:cons] batch=%u consumed=%u avail=%u peak=%d :",
+                       (unsigned)batch_count, (unsigned)n,
+                       (unsigned)audio_ringbuf_available(s_rbtest_buf),
+                       (int)batch_peak);
+                uint8_t limit = (n < 4) ? n : 4;
+                for (uint8_t i = 0; i < limit; i++) {
+                    printf(" %04X", (uint16_t)buf[i]);
+                }
+                printf("\n");
+            }
+
+            batch_count++;
+        } else {
+            /* Buffer empty — yield to allow more samples to arrive */
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+
+        /* Print consumer summary every ~1 second (100 batches) */
+        if (batch_count >= 100) {
+            printf("[rbtest] === consumer summary #%u: consumed=%u samples, "
+                   "peak=%d (%.1f%% FS), overflow=%s ===\n",
+                   (unsigned)summary_count + 1,
+                   (unsigned)total_consumed,
+                   (int)peak_amp,
+                   (float)peak_amp * 100.0f / 32767.0f,
+                   audio_ringbuf_overflow_take(s_rbtest_buf) ? "YES" : "no");
+            total_consumed = 0;
+            batch_count    = 0;
+            peak_amp       = 0;
+            summary_count++;
+        }
+    }
+
+    free(buf);
+    s_rbtest_task = NULL;
+    ESP_LOGI(TAG, "rbtest consumer task exited");
+    vTaskDelete(NULL);
+}
+
 /* audio_record start [print_count]
  *   Start I2S microphone recording.
  *   print_count: number of PCM samples to print per batch (default 8, 0=silent)
@@ -863,6 +947,18 @@ static int cmd_audio_record(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "stop") == 0) {
+        /* Stop rbtest consumer first */
+        if (s_rbtest_task != NULL) {
+            vTaskDelete(s_rbtest_task);
+            s_rbtest_task = NULL;
+            ESP_LOGI(TAG, "rbtest consumer stopped");
+        }
+        if (s_rbtest_buf != NULL) {
+            audio_i2s_attach_ringbuf(NULL);
+            audio_ringbuf_destroy(s_rbtest_buf);
+            s_rbtest_buf = NULL;
+            ESP_LOGI(TAG, "Ring buffer destroyed");
+        }
         esp_err_t err = audio_i2s_stop_recording();
         printf("audio_record stop: %s\n", esp_err_to_name(err));
         return (err == ESP_OK) ? 0 : 1;
@@ -899,6 +995,79 @@ static int cmd_audio_record(int argc, char **argv)
             }
         }
         pca9557_scan_bus();
+        return 0;
+    }
+
+    /* audio_record rbtest [words] — ring buffer cross-core test.
+     * Creates a ring buffer, attaches it, starts I2S recording,
+     * and runs a consumer task (Core 1) that reads from the buffer.
+     * 'words': ring buffer capacity in samples (default = 4800 = 200ms @ 24kHz) */
+    if (strcmp(argv[1], "rbtest") == 0) {
+        if (s_rbtest_task != NULL) {
+            printf("rbtest already running. Stop with 'audio_record stop' first.\n");
+            return 1;
+        }
+
+        size_t capacity_words = 4800;  /* 200 ms @ 24 kHz */
+        if (argc >= 3) {
+            capacity_words = (size_t)atoi(argv[2]);
+        }
+
+        /* 1. Init ES7210 + I2S */
+        if (!es7210_is_initialised()) {
+            esp_err_t err = es7210_init();
+            if (err != ESP_OK) { printf("es7210_init: %s\n", esp_err_to_name(err)); return 1; }
+        }
+        if (!audio_i2s_is_initialised()) {
+            esp_err_t err = audio_i2s_init();
+            if (err != ESP_OK) { printf("audio_i2s_init: %s\n", esp_err_to_name(err)); return 1; }
+        }
+
+        /* 2. Create ring buffer in internal SRAM */
+        if (s_rbtest_buf != NULL) audio_ringbuf_destroy(s_rbtest_buf);
+        s_rbtest_buf = audio_ringbuf_create(capacity_words);
+        if (s_rbtest_buf == NULL) {
+            printf("audio_ringbuf_create failed\n");
+            return 1;
+        }
+        ESP_LOGI(TAG, "Ring buffer created: cap=%u words", (unsigned)capacity_words);
+
+        /* 3. Attach to I2S driver */
+        audio_i2s_attach_ringbuf(s_rbtest_buf);
+
+        /* 4. Start I2S recording (silent — no serial print) */
+        esp_err_t err = audio_i2s_start_recording(0);
+        if (err != ESP_OK) {
+            printf("audio_i2s_start_recording: %s\n", esp_err_to_name(err));
+            audio_i2s_attach_ringbuf(NULL);
+            audio_ringbuf_destroy(s_rbtest_buf);
+            s_rbtest_buf = NULL;
+            return 1;
+        }
+
+        /* 5. Start consumer task on Core 1 (same as Agent) */
+        BaseType_t res = xTaskCreatePinnedToCore(
+            rbtest_consumer_task,
+            "rbtest_cons",
+            4096,       /* stack size — must fit printf + ESP_LOGI calls */
+            NULL,       /* args */
+            4,          /* priority */
+            &s_rbtest_task,
+            1           /* Core 1 */
+        );
+        if (res != pdPASS) {
+            printf("Failed to create rbtest consumer task\n");
+            audio_i2s_stop_recording();
+            audio_i2s_attach_ringbuf(NULL);
+            audio_ringbuf_destroy(s_rbtest_buf);
+            s_rbtest_buf = NULL;
+            return 1;
+        }
+
+        printf("rbtest started: prod=Core 0 I2S, cons=Core 1 rbtest_cons, "
+               "buf=%u words (%ums @ 24kHz)\n",
+               (unsigned)capacity_words,
+               (unsigned)(capacity_words * 1000 / 24000));
         return 0;
     }
 

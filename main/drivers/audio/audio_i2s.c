@@ -62,6 +62,7 @@ static audio_i2s_config_t g_cfg;
 static i2s_chan_handle_t  s_rx_handle = NULL;
 static volatile bool       s_initialised = false;
 static TaskHandle_t        s_rec_task = NULL;
+static audio_ringbuf_t    *s_ringbuf = NULL;
 
 /* ------------------------------------------------------------------ */
 /*  Public API                                                         */
@@ -85,6 +86,17 @@ bool audio_i2s_is_initialised(void)
 void audio_i2s_get_config(audio_i2s_config_t *cfg)
 {
     if (cfg) *cfg = g_cfg;
+}
+
+void audio_i2s_attach_ringbuf(audio_ringbuf_t *rb)
+{
+    s_ringbuf = rb;
+    ESP_LOGI(TAG, "Ring buffer %s", rb ? "attached" : "detached");
+}
+
+audio_ringbuf_t *audio_i2s_get_ringbuf(void)
+{
+    return s_ringbuf;
 }
 
 esp_err_t audio_i2s_init(void)
@@ -246,6 +258,15 @@ static void audio_i2s_rec_task(void *arg)
                     printf(" ..(%u more)", (unsigned)(n - print_count));
                 }
                 printf("\n");
+            }
+
+            /* Push to ring buffer (SPSC — safe, producer only touches write_idx) */
+            if (s_ringbuf != NULL) {
+                size_t pushed = audio_ringbuf_push(s_ringbuf, buf, n);
+                if (pushed < n) {
+                    ESP_LOGW(TAG, "Ring buffer overflow: dropped %u samples",
+                             (unsigned)(n - pushed));
+                }
             }
         }
 

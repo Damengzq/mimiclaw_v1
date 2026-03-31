@@ -24,6 +24,7 @@ idf_component_register(
         "tools/gpio_policy.c"
         "skills/skill_loader.c"
         "onboard/wifi_onboard.c"
+        "drivers/audio/audio_ringbuf.c"
         "drivers/audio/audio_i2s.c"
         "drivers/audio/es7210.c"
         "drivers/audio/pca9557.c"

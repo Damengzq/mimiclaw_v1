@@ -35,7 +35,9 @@
       "Bash(idf.py -p /dev/ttyUSB0 build flash)",
       "Bash(fuser -k /dev/ttyUSB0)",
       "Bash(idf.py -p /dev/ttyUSB0 flash)",
-      "Bash(idf.py -p /dev/ttyUSB0 -b 921600 flash)"
+      "Bash(idf.py -p /dev/ttyUSB0 -b 921600 flash)",
+      "Bash(find /home/ubuntu/mimiclaw_v1/main -name agent* -o -name ringbuf* -o -name audio_ring*)",
+      "Bash(grep -v \"^$\")"
     ]
   }
 }
