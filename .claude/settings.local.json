@@ -1,0 +1,41 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Read(//home/ubuntu/**)",
+      "Read(//opt/**)",
+      "Bash(. /home/ubuntu/.espressif/esp-idf-v5.5.2/export.sh)",
+      "Bash(idf.py build:*)",
+      "Bash(find /home/ubuntu/Downloads/xiaozhi-esp32 -name *lichuang* -o -name *立创*)",
+      "Bash(. /home/ubuntu/esp-idf/export.sh)",
+      "Bash(find /home/ubuntu/.espressif/esp-idf-v5.5.2 -name i2c*.h)",
+      "Bash(idf.py -p /dev/ttyUSB0 flash monitor)",
+      "Read(//dev/**)",
+      "Bash(stty -F /dev/ttyUSB0)",
+      "Bash(find /home/ubuntu/.espressif -path */es7210* -name *.h -o -path */es7210* -name *.c)",
+      "Bash(find /home/ubuntu/Downloads/xiaozhi-esp32 -name es7210*)",
+      "Bash(grep -n \"PCA9557\\\\|pca9557\\\\|gpio_expander\\\\|power\\\\|reset\\\\|AUDIO_CODEC\\\\|pa_pin\\\\|PA_PIN\" /home/ubuntu/Downloads/xiaozhi-esp32/main/boards/lichuang-dev/*.cc /home/ubuntu/Downloads/xiaozhi-esp32/main/boards/lichuang-dev/*.h)",
+      "Bash(echo \"Exit: $?\")",
+      "Bash(/home/ubuntu/.espressif/python_env/idf5.5_py3.10_env/bin/python /home/ubuntu/.espressif/esp-idf-v5.5.2/tools/idf.py -C /home/ubuntu/mimiclaw_v1 build)",
+      "Bash(find /home/ubuntu/.espressif/esp-idf-v5.5.2 -path */esp_codec_dev/* -name *.h)",
+      "Bash(find /home/ubuntu/.espressif -path */es7210* -name *.h)",
+      "Bash(find /home/ubuntu/.espressif -path */managed_components/* -name *codec*)",
+      "Bash(ls -la /dev/ttyUSB* /dev/ttyACM*)",
+      "Bash(python3 -c \"import serial.tools.list_ports; [print\\(p.device, p.description\\) for p in serial.tools.list_ports.comports\\(\\)]\")",
+      "Bash(fuser /dev/ttyUSB0)",
+      "Bash(fuser /dev/ttyACM0)",
+      "Bash(python3 -c \":*)",
+      "Bash(pkill -f \"idf_monitor\\\\|esptool\\\\|serial\")",
+      "Bash(kill -9 23973)",
+      "Bash(tee /tmp/flash_log.txt)",
+      "Bash(python3:*)",
+      "Bash(killall -9 idf_monitor.py python3 esptool.py)",
+      "Bash(killall -9 python3 idf_monitor.py)",
+      "Bash(killall -9 python3)",
+      "Bash(idf.py -p /dev/ttyUSB0 build flash)",
+      "Bash(fuser -k /dev/ttyUSB0)",
+      "Bash(idf.py -p /dev/ttyUSB0 flash)",
+      "Bash(idf.py -p /dev/ttyUSB0 -b 921600 flash)"
+    ]
+  }
+}
