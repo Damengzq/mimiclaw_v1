@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <math.h>
 #include <dirent.h>
 #include "esp_log.h"
 #include "esp_console.h"
@@ -789,6 +790,97 @@ static int cmd_restart(int argc, char **argv)
 static audio_ringbuf_t *s_rbtest_buf  = NULL;
 static TaskHandle_t     s_rbtest_task = NULL;
 
+/* === Audio level meter consumer (A3) === */
+
+/* Ring buffer + level meter task for 'audio_record start' command.
+ * Separate from rbtest so both can run independently. */
+static audio_ringbuf_t *s_rec_ringbuf  = NULL;
+static TaskHandle_t      s_rec_level_task = NULL;
+
+/* Draw ASCII audio level bar.
+ * rms_dB: RMS level in dBFS (0 = full scale, -60 = silence)
+ * peak_dB: peak level in dBFS
+ * width: bar width in characters */
+static void print_level_bar(int rms_dB, int peak_dB, unsigned width)
+{
+    if (rms_dB < -60)   rms_dB = -60;
+    if (rms_dB > 0)     rms_dB = 0;
+    if (peak_dB < -60)  peak_dB = -60;
+    if (peak_dB > 0)   peak_dB = 0;
+
+    unsigned peak_pos  = (unsigned)((peak_dB + 60) * (int)width / 60);
+    unsigned rms_pos   = (unsigned)((rms_dB  + 60) * (int)width / 60);
+
+    /* dB scale labels */
+    printf("  %4d/%4d dBFS |", rms_dB, peak_dB);
+    for (unsigned i = 0; i < width; i++) {
+        if (i == peak_pos && i > rms_pos) {
+            putchar('|');  /* peak marker */
+        } else if (i < rms_pos) {
+            putchar('#');  /* filled = RMS level */
+        } else if (i == rms_pos) {
+            putchar(':');
+        } else {
+            putchar(' ');
+        }
+    }
+    putchar('|');
+}
+
+/* Level meter consumer task: reads from the recording ring buffer,
+ * computes RMS + peak per 240-sample batch, prints an ASCII level bar. */
+static void level_meter_task(void *arg)
+{
+    (void)arg;
+
+    const size_t batch_words = 240;  /* 10 ms @ 24 kHz */
+    int16_t *buf = (int16_t *)heap_caps_calloc(batch_words, sizeof(int16_t),
+                                                MALLOC_CAP_INTERNAL);
+    if (buf == NULL) {
+        ESP_LOGE(TAG, "level_meter: OOM");
+        s_rec_level_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Level meter started on core %d", xPortGetCoreID());
+
+    while (s_rec_ringbuf != NULL) {
+        size_t n = audio_ringbuf_pop(s_rec_ringbuf, buf, batch_words);
+
+        if (n == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        /* Compute RMS and peak for this batch */
+        int32_t sum_squares = 0;
+        int16_t peak = 0;
+        for (size_t i = 0; i < n; i++) {
+            int32_t s = buf[i];
+            sum_squares += s * s;
+            int16_t abs = (s < 0) ? -s : s;
+            if (abs > peak) peak = abs;
+        }
+
+        /* RMS = sqrt(mean of squares) */
+        float rms = (float)sqrt((double)sum_squares / n);
+        if (rms < 1.0f) rms = 1.0f;  /* floor to avoid log(0) */
+
+        /* Convert to dBFS: 0 dB = full-scale (32767 for 16-bit) */
+        int rms_dB  = (int)(20.0f * log10f(rms / 32767.0f));
+        int peak_dB = (peak == 0) ? -60 : (int)(20.0f * log10f((float)peak / 32767.0f));
+
+        print_level_bar(rms_dB, peak_dB, 40);
+        putchar('\n');
+    }
+
+    free(buf);
+    s_rec_level_task = NULL;
+    ESP_LOGI(TAG, "Level meter task exited");
+    vTaskDelete(NULL);
+}
+
 /* Consumer task: runs on Core 1 (or any), reads from ring buffer.
  * Prints a summary every second showing consumer-side stats. */
 static void rbtest_consumer_task(void *arg)
@@ -867,22 +959,41 @@ static void rbtest_consumer_task(void *arg)
     vTaskDelete(NULL);
 }
 
-/* audio_record start [print_count]
- *   Start I2S microphone recording.
- *   print_count: number of PCM samples to print per batch (default 8, 0=silent)
- *   Example: audio_record start 16
+/* audio_record start [mode]
+ *   Start I2S microphone recording with live level meter.
+ *   mode: "hex"   = print raw PCM hex samples (like before)
+ *         "meter" = show real-time dBFS level bar (default)
+ *         "both"  = hex + meter
+ *         "silent" = ring buffer only (no output)
+ *
+ *   The ring buffer is automatically created and shared with any consumers.
+ *   Use 'audio_record status' to see buffer stats.
  */
 static int cmd_audio_record(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("Usage: audio_record start [print_count]  — start recording\n"
-               "       audio_record stop                — stop recording\n"
-               "       audio_record status             — show ES7210 + I2S state\n"
-               "       audio_record init               — init ES7210 + I2S only (no task)\n");
+        printf("audio_record commands:\n"
+               "  start [mode]    — start recording (mode: hex|meter|both|silent)\n"
+               "  stop            — stop recording and free ring buffer\n"
+               "  status          — show ES7210/I2S state + ring buffer stats\n"
+               "  config          — show current I2S config\n"
+               "  init            — init ES7210 + I2S only (no task/ringbuf)\n"
+               "  mono <0|1>      — set mono slot: 0=RIGHT, 1=LEFT\n"
+               "  scan            — I2C bus scan\n"
+               "  rbtest [words]  — cross-core SPSC ring buffer test\n");
         return 1;
     }
 
     if (strcmp(argv[1], "start") == 0) {
+        if (s_rec_level_task != NULL || s_rec_ringbuf != NULL) {
+            printf("Recording already started. Stop first.\n");
+            return 1;
+        }
+        if (s_rbtest_task != NULL) {
+            printf("rbtest is running. Stop it first.\n");
+            return 1;
+        }
+
         if (!es7210_is_initialised()) {
             ESP_LOGI(TAG, "ES7210 not inited, initialising now...");
             esp_err_t err = es7210_init();
@@ -900,13 +1011,45 @@ static int cmd_audio_record(int argc, char **argv)
             }
         }
 
-        uint8_t print_count = 8;
-        if (argc >= 3) {
-            print_count = (uint8_t)atoi(argv[2]);
+        /* Determine display mode */
+        const char *mode = (argc >= 3) ? argv[2] : "meter";
+        bool show_hex   = (strcmp(mode, "hex")   == 0 || strcmp(mode, "both") == 0);
+        bool show_meter = (strcmp(mode, "meter") == 0 || strcmp(mode, "both") == 0);
+        bool silent     = (strcmp(mode, "silent") == 0);
+
+        /* Create ring buffer (4800 words = 200ms @ 24 kHz) */
+        s_rec_ringbuf = audio_ringbuf_create(4800);
+        if (s_rec_ringbuf == NULL) {
+            printf("audio_ringbuf_create failed\n");
+            return 1;
         }
+        audio_i2s_attach_ringbuf(s_rec_ringbuf);
+
+        /* Start I2S recording (silent from I2S side — level meter handles output) */
+        uint8_t print_count = show_hex ? 8 : 0;
         esp_err_t err = audio_i2s_start_recording(print_count);
-        printf("audio_record start: %s\n", esp_err_to_name(err));
-        return (err == ESP_OK) ? 0 : 1;
+        if (err != ESP_OK) {
+            printf("audio_i2s_start_recording: %s\n", esp_err_to_name(err));
+            audio_i2s_attach_ringbuf(NULL);
+            audio_ringbuf_destroy(s_rec_ringbuf);
+            s_rec_ringbuf = NULL;
+            return 1;
+        }
+
+        /* Start level meter consumer on Core 1 */
+        if (show_meter && !silent) {
+            BaseType_t res = xTaskCreatePinnedToCore(
+                level_meter_task, "audio_level",
+                4096, NULL, 4, &s_rec_level_task, 1);
+            if (res != pdPASS) {
+                ESP_LOGW(TAG, "Failed to create level meter task");
+                s_rec_level_task = NULL;
+            }
+        }
+
+        printf("audio_record start: %s  (mode=%s, ringbuf=4800w)\n",
+               esp_err_to_name(err), mode);
+        return 0;
     }
 
     /* audio_record mono <0|1> — switch I2S slot: 0=RIGHT (ES7210 default), 1=LEFT */
@@ -947,7 +1090,19 @@ static int cmd_audio_record(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "stop") == 0) {
-        /* Stop rbtest consumer first */
+        /* Stop level meter consumer */
+        if (s_rec_level_task != NULL) {
+            vTaskDelete(s_rec_level_task);
+            s_rec_level_task = NULL;
+            ESP_LOGI(TAG, "Level meter stopped");
+        }
+        if (s_rec_ringbuf != NULL) {
+            audio_i2s_attach_ringbuf(NULL);
+            audio_ringbuf_destroy(s_rec_ringbuf);
+            s_rec_ringbuf = NULL;
+            ESP_LOGI(TAG, "Recording ring buffer destroyed");
+        }
+        /* Stop rbtest consumer */
         if (s_rbtest_task != NULL) {
             vTaskDelete(s_rbtest_task);
             s_rbtest_task = NULL;
@@ -957,16 +1112,56 @@ static int cmd_audio_record(int argc, char **argv)
             audio_i2s_attach_ringbuf(NULL);
             audio_ringbuf_destroy(s_rbtest_buf);
             s_rbtest_buf = NULL;
-            ESP_LOGI(TAG, "Ring buffer destroyed");
+            ESP_LOGI(TAG, "rbtest ring buffer destroyed");
         }
         esp_err_t err = audio_i2s_stop_recording();
         printf("audio_record stop: %s\n", esp_err_to_name(err));
         return (err == ESP_OK) ? 0 : 1;
     }
 
+    /* audio_record config — show I2S + ES7210 config */
+    if (strcmp(argv[1], "config") == 0) {
+        printf("ES7210 initialised: %s\n", es7210_is_initialised() ? "yes" : "no");
+        printf("I2S initialised:     %s\n", audio_i2s_is_initialised() ? "yes" : "no");
+        audio_i2s_config_t cfg;
+        audio_i2s_get_config(&cfg);
+        printf("Sample rate:   %u Hz\n", (unsigned)cfg.sample_rate_hz);
+        printf("Bits/sample:  %u\n",     cfg.bits_per_sample);
+        printf("Mono slot:    %s (%s)\n",
+               cfg.mono_channel ? "LEFT" : "RIGHT",
+               cfg.mono_channel ? "ES7210 CH1 mono → LEFT" : "ES7210 CH1 mono → RIGHT");
+        printf("MIC1 gain:    30 dB (preamp, register 0x43=0x1A)\n");
+        char rb_desc[128];
+        rb_desc[0] = '\0';
+        if (s_rec_ringbuf != NULL) {
+            audio_ringbuf_describe(s_rec_ringbuf, rb_desc, sizeof(rb_desc));
+        } else if (s_rbtest_buf != NULL) {
+            audio_ringbuf_describe(s_rbtest_buf, rb_desc, sizeof(rb_desc));
+        }
+        if (rb_desc[0]) {
+            printf("Ring buffer:   %s\n", rb_desc);
+        }
+        printf("Recording:     %s\n", s_rec_level_task ? "running (meter)" : "not running");
+        printf("rbtest:       %s\n", s_rbtest_task    ? "running"           : "not running");
+        return 0;
+    }
+
     if (strcmp(argv[1], "status") == 0) {
         printf("ES7210 initialised: %s\n", es7210_is_initialised() ? "yes" : "no");
         printf("I2S initialised:     %s\n", audio_i2s_is_initialised() ? "yes" : "no");
+        if (s_rec_ringbuf != NULL) {
+            char rb_desc[128];
+            audio_ringbuf_describe(s_rec_ringbuf, rb_desc, sizeof(rb_desc));
+            printf("Recording ringbuf: %s\n", rb_desc);
+            printf("Level meter:       %s\n", s_rec_level_task ? "running" : "stopped");
+        } else if (s_rbtest_buf != NULL) {
+            char rb_desc[128];
+            audio_ringbuf_describe(s_rbtest_buf, rb_desc, sizeof(rb_desc));
+            printf("rbtest ringbuf:  %s\n", rb_desc);
+            printf("rbtest consumer: %s\n", s_rbtest_task ? "running" : "stopped");
+        } else {
+            printf("No active ring buffer.\n");
+        }
         return 0;
     }
 

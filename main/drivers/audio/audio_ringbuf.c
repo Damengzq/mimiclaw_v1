@@ -204,3 +204,17 @@ bool audio_ringbuf_overflow_take(audio_ringbuf_t *rb)
     rb->overflow = false;
     return v;
 }
+
+void audio_ringbuf_describe(const audio_ringbuf_t *rb, char *buf, size_t len)
+{
+    if (rb == NULL || buf == NULL) {
+        if (buf) buf[0] = '\0';
+        return;
+    }
+    size_t avail = rb->write_idx - rb->read_idx;
+    snprintf(buf, len, "cap=%u words, used=%u (%.1f%%), overflow=%s",
+             (unsigned)rb->capacity,
+             (unsigned)avail,
+             (float)avail * 100.0f / rb->capacity,
+             rb->overflow ? "YES" : "no");
+}

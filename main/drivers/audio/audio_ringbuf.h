@@ -112,3 +112,12 @@ bool audio_ringbuf_is_empty(const audio_ringbuf_t *rb);
  * Sets the overflow flag to false after reading.
  */
 bool audio_ringbuf_overflow_take(audio_ringbuf_t *rb);
+
+/**
+ * @brief Fill a human-readable info string (for CLI status display).
+ *
+ * @param rb    Ring buffer handle.
+ * @param buf   Output buffer.
+ * @param len   Buffer length.
+ */
+void audio_ringbuf_describe(const audio_ringbuf_t *rb, char *buf, size_t len);
